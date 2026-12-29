@@ -3,6 +3,7 @@ name: macOS iPadOS 27 Build (liuqin)
 # Builds the official arm64e iPadOS 27.0.1 (24A446) MH_FILESET prelinked XNU
 # kernel (Apple Clang + LTO), UniXNU EFI package, liuqinPkg UEFI firmware
 # (with v4 vendor_ramdisk FAT scanner), payload, and boot.img on macos-26.
+# macos-26-intel is available as an x86 fallback when the arm64 hosted pool is constrained.
 
 on:
   workflow_dispatch:
@@ -16,13 +17,14 @@ on:
           - full
           - kernel
       runner:
-        description: "GitHub-hosted macOS arm64 runner (macos-15 has capacity; macos-26 has Xcode 26.6 but was capacity-constrained)"
+        description: "GitHub-hosted macOS runner (arm64 is preferred; macos-26-intel is the x86 fallback when arm64 capacity is constrained)"
         required: false
         default: "macos-15"
         type: choice
         options:
           - macos-15
           - macos-26
+          - macos-26-intel
 
 permissions:
   contents: read
