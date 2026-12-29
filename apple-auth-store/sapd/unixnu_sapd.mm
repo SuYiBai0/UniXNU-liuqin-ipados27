@@ -36,6 +36,7 @@ static_assert(sizeof(fuxi_uc_hook) == sizeof(uc_hook), "fuxi_uc_hook must match 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1781,6 +1782,285 @@ struct NacService {
 
 static NacService g_nac;
 
+// ============================================================================
+// Optional Unsandboxed Loopback NAC Relay Bridge (/private/var/db/unixnu-auth/nac_signer.conf)
+// ============================================================================
+// Sandboxed Preferences / appleaccountd cannot read /private/var/db/unixnu-auth/nac_signer.conf
+// directly under stock Sandbox.kext (EPERM), so they forward POST /absinthe-sign to root
+// unixnu-sapd. When nac_signer.conf configures endpoint=127.0.0.1:<port> + nonce=<token>
+// (served by apple-auth-store/scripts/macos_nac_relay.m for one-time initial System iCloud
+// /setup/signin/v2/login), unixnu-sapd proxies the sign request over the 4-byte length-prefixed
+// JSON protocol and falls back seamlessly to local AOSKit NacService when absent or offline.
+struct SapdNacRelayConf {
+    bool enabled;
+    uint16_t port;
+    char nonce[129];
+};
+
+static pthread_mutex_t g_sapd_nac_relay_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_sapd_nac_relay_cached_ms = 0;
+static SapdNacRelayConf g_sapd_nac_relay_cache = { false, 0, "" };
+static volatile uint64_t g_sapd_nac_relay_seq = 0;
+static volatile uint64_t g_sapd_nac_relay_signed = 0;
+static volatile uint32_t g_sapd_nac_relay_warn_cnt = 0;
+
+static bool sapd_parse_loopback_ep(const char *val, size_t len, uint16_t *port_out) {
+    static const char k_lo[] = "127.0.0.1:";
+    const size_t k_lo_len = sizeof(k_lo) - 1u;
+    if (port_out) *port_out = 0;
+    if (!val || !port_out || len <= k_lo_len || len > k_lo_len + 5u) return false;
+    if (memcmp(val, k_lo, k_lo_len) != 0) return false;
+    uint32_t p = 0;
+    for (size_t i = k_lo_len; i < len; ++i) {
+        unsigned char c = (unsigned char)val[i];
+        if (c < '0' || c > '9') return false;
+        p = p * 10u + (uint32_t)(c - '0');
+        if (p > 65535u) return false;
+    }
+    if (p == 0u || p > 65535u) return false;
+    *port_out = (uint16_t)p;
+    return true;
+}
+
+static bool sapd_parse_nonce_tok(const char *val, size_t len, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!val || !out || cap < 129u || len < 8u || len > 128u) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)val[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  c == '-' || c == '_' || c == '.' || c == ':';
+        if (!ok) { out[0] = '\0'; return false; }
+        out[i] = (char)c;
+    }
+    out[len] = '\0';
+    return true;
+}
+
+static void sapd_read_nac_relay_conf(SapdNacRelayConf *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    int64_t now = monotonic_ms();
+    pthread_mutex_lock(&g_sapd_nac_relay_mu);
+    if (g_sapd_nac_relay_cached_ms > 0 && now >= g_sapd_nac_relay_cached_ms &&
+        (now - g_sapd_nac_relay_cached_ms) < 3000LL) {
+        *out = g_sapd_nac_relay_cache;
+        pthread_mutex_unlock(&g_sapd_nac_relay_mu);
+        return;
+    }
+    pthread_mutex_unlock(&g_sapd_nac_relay_mu);
+
+    SapdNacRelayConf parsed = { false, 0, "" };
+    int fd = open("/private/var/db/unixnu-auth/nac_signer.conf",
+                  O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+            (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 && st.st_size > 0 && st.st_size <= 512) {
+            char raw[513];
+            ssize_t n = 0;
+            do { n = read(fd, raw, 512); } while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                raw[n] = '\0';
+                bool has_ep = false, has_nonce = false, disabled = false, invalid = false;
+                uint16_t port = 0;
+                char nonce[129] = "";
+                size_t pos = 0, rlen = (size_t)n;
+                while (pos < rlen) {
+                    size_t ls = pos;
+                    while (pos < rlen && raw[pos] != '\n') {
+                        if (raw[pos] == '\0') { invalid = true; break; }
+                        pos++;
+                    }
+                    if (invalid) break;
+                    size_t le = pos;
+                    if (pos < rlen && raw[pos] == '\n') pos++;
+                    if (le > ls && raw[le - 1] == '\r') le--;
+                    while (ls < le && (raw[ls] == ' ' || raw[ls] == '\t')) ls++;
+                    while (le > ls && (raw[le - 1] == ' ' || raw[le - 1] == '\t')) le--;
+                    if (ls >= le || raw[ls] == '#') continue;
+                    const char *line = raw + ls;
+                    size_t llen = le - ls;
+                    const char *eq = (const char *)memchr(line, '=', llen);
+                    if (eq) {
+                        size_t klen = (size_t)(eq - line);
+                        while (klen > 0 && (line[klen - 1] == ' ' || line[klen - 1] == '\t')) klen--;
+                        const char *val = eq + 1;
+                        size_t vlen = llen - (size_t)(val - line);
+                        while (vlen > 0 && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+                        while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) vlen--;
+                        if (klen == 8 && memcmp(line, "endpoint", 8) == 0) {
+                            if (sapd_parse_loopback_ep(val, vlen, &port)) has_ep = true;
+                            else invalid = true;
+                        } else if (klen == 5 && memcmp(line, "nonce", 5) == 0) {
+                            if (sapd_parse_nonce_tok(val, vlen, nonce, sizeof(nonce))) has_nonce = true;
+                            else invalid = true;
+                        } else if (klen == 7 && memcmp(line, "enabled", 7) == 0) {
+                            if (vlen == 1 && val[0] == '0') disabled = true;
+                            else if (vlen == 3 && strncasecmp(val, "off", 3) == 0) disabled = true;
+                            else if (vlen == 5 && strncasecmp(val, "false", 5) == 0) disabled = true;
+                            else if (vlen == 2 && strncasecmp(val, "no", 2) == 0) disabled = true;
+                        }
+                    } else {
+                        size_t sp = 0;
+                        while (sp < llen && line[sp] != ' ' && line[sp] != '\t') sp++;
+                        if (sp > 0 && sp < llen) {
+                            size_t ns = sp;
+                            while (ns < llen && (line[ns] == ' ' || line[ns] == '\t')) ns++;
+                            if (sapd_parse_loopback_ep(line, sp, &port) &&
+                                sapd_parse_nonce_tok(line + ns, llen - ns, nonce, sizeof(nonce))) {
+                                has_ep = true;
+                                has_nonce = true;
+                            } else {
+                                invalid = true;
+                            }
+                        }
+                    }
+                }
+                if (!invalid && !disabled && has_ep && has_nonce && port != 8099u) {
+                    parsed.enabled = true;
+                    parsed.port = port;
+                    memcpy(parsed.nonce, nonce, sizeof(parsed.nonce));
+                }
+            }
+        }
+        close(fd);
+    }
+
+    pthread_mutex_lock(&g_sapd_nac_relay_mu);
+    g_sapd_nac_relay_cached_ms = now;
+    g_sapd_nac_relay_cache = parsed;
+    *out = parsed;
+    pthread_mutex_unlock(&g_sapd_nac_relay_mu);
+}
+
+static bool sapd_read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = recv(fd, p + off, len - off, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        off += (size_t)r;
+    }
+    return true;
+}
+
+static bool sapd_write_exact(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = send(fd, p + off, len - off, 0);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        off += (size_t)w;
+    }
+    return true;
+}
+
+static bool try_upstream_nac_relay_sign(const uint8_t *data, size_t len, std::vector<uint8_t> &sig_out) {
+    SapdNacRelayConf conf;
+    sapd_read_nac_relay_conf(&conf);
+    if (!conf.enabled || data == nullptr || len == 0 || len > (1024u * 1024u)) {
+        return false;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    set_socket_flags(fd);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(conf.port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc < 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        int pr = poll(&pfd, 1, 2000);
+        int so_err = -1;
+        socklen_t slen = sizeof(so_err);
+        if (pr > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+            rc = 0;
+        }
+    }
+    if (rc != 0) {
+        close(fd);
+        if (__atomic_fetch_add(&g_sapd_nac_relay_warn_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+            os_log_error(g_log, "fuxi-sapd[nac-relay]: upstream 127.0.0.1:%u unreachable; falling back to local AOSKit",
+                         (unsigned)conf.port);
+        }
+        return false;
+    }
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    struct timeval tv_snd = { 4, 0 }, tv_rcv = { 10, 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
+
+    uint64_t req_id = __atomic_add_fetch(&g_sapd_nac_relay_seq, 1ULL, __ATOMIC_RELAXED);
+    NSString *nonceStr = [NSString stringWithUTF8String:conf.nonce];
+    NSData *bodyData = [NSData dataWithBytes:data length:len];
+    NSString *bodyB64 = [bodyData base64EncodedStringWithOptions:0];
+    if (!nonceStr || !bodyB64) {
+        close(fd);
+        return false;
+    }
+    NSDictionary *reqObj = @{
+        @"op": @"nac-sign",
+        @"nonce": nonceStr,
+        @"request": @(req_id),
+        @"body": bodyB64,
+    };
+    NSData *wireReq = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
+    if (!wireReq || wireReq.length == 0 || wireReq.length > 1500000u) {
+        close(fd);
+        return false;
+    }
+    uint32_t reqLenNet = htonl((uint32_t)wireReq.length);
+    if (!sapd_write_exact(fd, &reqLenNet, sizeof(reqLenNet)) ||
+        !sapd_write_exact(fd, wireReq.bytes, wireReq.length)) {
+        close(fd);
+        return false;
+    }
+    uint32_t repLenNet = 0;
+    if (!sapd_read_exact(fd, &repLenNet, sizeof(repLenNet))) {
+        close(fd);
+        return false;
+    }
+    uint32_t repLen = ntohl(repLenNet);
+    if (repLen == 0 || repLen > 32768u) {
+        close(fd);
+        return false;
+    }
+    NSMutableData *wireRep = [NSMutableData dataWithLength:repLen];
+    if (!wireRep || !sapd_read_exact(fd, wireRep.mutableBytes, repLen)) {
+        close(fd);
+        return false;
+    }
+    close(fd);
+
+    id parsed = [NSJSONSerialization JSONObjectWithData:wireRep options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) return false;
+    NSDictionary *rep = (NSDictionary *)parsed;
+    id repNonce = rep[@"nonce"];
+    id repReq = rep[@"request"];
+    id repSig = rep[@"signature"];
+    if (![repNonce isKindOfClass:[NSString class]] || ![(NSString *)repNonce isEqualToString:nonceStr] ||
+        ![repReq isKindOfClass:[NSNumber class]] || [(NSNumber *)repReq unsignedLongLongValue] != req_id ||
+        ![repSig isKindOfClass:[NSString class]] || [(NSString *)repSig length] == 0) {
+        return false;
+    }
+    NSData *outSig = [[NSData alloc] initWithBase64EncodedString:(NSString *)repSig options:0];
+    if (!outSig || outSig.length == 0 || outSig.length > 16384u) return false;
+    const uint8_t *sb = (const uint8_t *)outSig.bytes;
+    sig_out.assign(sb, sb + outSig.length);
+    uint64_t cnt = __atomic_add_fetch(&g_sapd_nac_relay_signed, 1ULL, __ATOMIC_RELAXED);
+    os_log_error(g_log, "fuxi-sapd[nac-relay]: upstream relay signed #%llu (%zu B -> %zu B, type=0x%02x)",
+                 (unsigned long long)cnt, len, sig_out.size(), (unsigned)sig_out[0]);
+    return true;
+}
+
 static std::string build_unified_health_json() {
     bool sap_avail = false, sap_loaded = false, sap_ready = false;
     uint64_t sap_signed = 0, sap_hs = 0;
@@ -1790,12 +2070,17 @@ static std::string build_unified_health_json() {
     uint64_t nac_signed = 0, nac_hs = 0;
     g_nac.snapshot_stats(nac_avail, nac_loaded, nac_ready, nac_signed, nac_hs);
 
-    char buf[512];
+    SapdNacRelayConf rconf;
+    sapd_read_nac_relay_conf(&rconf);
+    uint64_t relay_signed = __atomic_load_n(&g_sapd_nac_relay_signed, __ATOMIC_RELAXED);
+
+    char buf[640];
     snprintf(buf, sizeof(buf),
              "{\"ok\":true,\"sap_available\":%s,\"engine_loaded\":%s,\"sap_ready\":%s,"
              "\"signed\":%llu,\"handshakes\":%llu,"
              "\"nac_available\":%s,\"nac_engine_loaded\":%s,\"nac_ready\":%s,"
-             "\"nac_signed\":%llu,\"nac_handshakes\":%llu}",
+             "\"nac_signed\":%llu,\"nac_handshakes\":%llu,"
+             "\"nac_relay_configured\":%s,\"nac_relay_signed\":%llu}",
              sap_avail ? "true" : "false",
              sap_loaded ? "true" : "false",
              sap_ready ? "true" : "false",
@@ -1805,7 +2090,9 @@ static std::string build_unified_health_json() {
              nac_loaded ? "true" : "false",
              nac_ready ? "true" : "false",
              (unsigned long long)nac_signed,
-             (unsigned long long)nac_hs);
+             (unsigned long long)nac_hs,
+             rconf.enabled ? "true" : "false",
+             (unsigned long long)relay_signed);
     return std::string(buf);
 }
 
@@ -1924,14 +2211,17 @@ static void handle_client(int cfd) {
 
         if (fuxi_ani_path_is_endpoint(path.c_str(), "/absinthe-healthz") ||
             fuxi_ani_path_is_endpoint(path.c_str(), "/healthz")) {
-            bool nac_ok = g_nac.aoskit_available();
+            SapdNacRelayConf rconf;
+            sapd_read_nac_relay_conf(&rconf);
+            bool nac_ok = rconf.enabled || g_nac.aoskit_available();
             bool mescal_ok = g_sap.libs_available();
-            char buf[192];
+            char buf[224];
             int n = snprintf(buf, sizeof(buf),
-                             "{\"status\":\"%s\",\"engine\":\"fuxi-sapd-nac\",\"aoskit\":%s,\"mescal\":%s}",
+                             "{\"status\":\"%s\",\"engine\":\"fuxi-sapd-nac\",\"aoskit\":%s,\"mescal\":%s,\"relay\":%s}",
                              nac_ok ? "ok" : "unavailable",
-                             nac_ok ? "true" : "false",
-                             mescal_ok ? "true" : "false");
+                             g_nac.aoskit_available() ? "true" : "false",
+                             mescal_ok ? "true" : "false",
+                             rconf.enabled ? "true" : "false");
             if (nac_ok) {
                 send_http_response(cfd, 200, "OK", "application/json", buf, (size_t)n);
             } else {
@@ -1950,7 +2240,8 @@ static void handle_client(int cfd) {
                 return;
             }
             std::vector<uint8_t> sig;
-            if (g_nac.sign_bytes(body.data(), body.size(), sig) && !sig.empty()) {
+            if ((try_upstream_nac_relay_sign(body.data(), body.size(), sig) ||
+                 g_nac.sign_bytes(body.data(), body.size(), sig)) && !sig.empty()) {
                 send_http_response(cfd, 200, "OK", "application/octet-stream", sig.data(), sig.size());
             } else {
                 const char *m = "{\"error\":\"nac_sign_failed\"}";

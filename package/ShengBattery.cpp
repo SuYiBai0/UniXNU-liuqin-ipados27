@@ -7,7 +7,7 @@
 //
 // Adapted for liuqin (SM8475, single-cell 8600 mAh / 67W Xiaomi MiPPS fast charging):
 // - Boot-arg switches: charge-auth=0 disables 67W MiPPS auth (default 1); charge-thermal-write=0 disables prop 10 index writes
-//   (default 1); charge-thermal-remove=1 opts in to XM_PROP_THERMAL_REMOVE (default 0); usb-sdp-ma overrides PC SDP ICL.
+//   (default 1); charge-thermal-remove=0 disables XM_PROP_THERMAL_REMOVE (default 1); usb-sdp-ma overrides PC SDP ICL.
 // - Everything runs on the service's work loop. The DSP thread's callbacks only copy a message into a small ring and signal an
 //   IOInterruptEventSource (no provider: a software event), so the DSP thread never waits for this driver.
 #include <IOKit/IOLib.h>
@@ -106,7 +106,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     ShengChargeThermal thermal;
-    bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = false, fccWriteEnabled = false;
+    bool chargeAuthEnabled = true, thermalWriteEnabled = true, thermalRemoveEnabled = true, fccWriteEnabled = false;
     bool cableKnown = false, usbDisconnected = false, lastAdapterVerified = false, lastExternal = false;
     uint32_t cableGeneration = 0;
     uint64_t lastThermalMs = 0, lastChargeSig = ~0ULL, lastTelemetrySig = ~0ULL;
@@ -304,21 +304,22 @@ class ShengBattery : public IOPMPowerSource {
         }
         const uint32_t targetFccUa = out.fcc_ua > maxFccUa ? maxFccUa : out.fcc_ua;
         // If ADSP is still stuck at its boot thermal/FCC cap (e.g. 2000000 uA) while we want
-        // full 67W charging, ensure prop 10 (thermal level), prop 12 (FCC uA), and XM_PROP_THERMAL_REMOVE (0x53) are written.
+        // full 67W charging, ensure prop 10 (thermal level), prop 12 (FCC uA), and XM_PROP_THERMAL_REMOVE (0x52) are written.
+        const bool wallExternal = s.external && !isPcUsbDataPort();
         const bool liftNeeded = s.external && out.thermal_level == 0u &&
             ((bm.valid >> BmThermalLevel) & 1u) && bm.value[BmThermalLevel] > 0 &&
             bm.value[BmThermalLevel] < 6000000 && bm.thermal_acked != 0;
         const bool fccLiftNeeded = fccWriteEnabled && s.external && targetFccUa >= 6000000u &&
             ((bm.valid >> BmChargeCurrent) & 1u) && bm.value[BmChargeCurrent] > 0 &&
             bm.value[BmChargeCurrent] < 6000000 && bm.fcc_acked != targetFccUa;
-        const bool trLiftNeeded = thermalRemoveEnabled && s.external && bm.thermal_remove_acked != 1;
+        const bool trLiftNeeded = thermalRemoveEnabled && wallExternal && bm.thermal_remove_acked != 1;
         if (out.write_due || liftNeeded || fccLiftNeeded || trLiftNeeded) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
             if (fccWriteEnabled) {
                 sheng_battmgr_set_fcc_ua(&bm, targetFccUa);
             }
             if (thermalRemoveEnabled) {
-                sheng_battmgr_set_thermal_remove(&bm, s.external ? 1 : 0);
+                sheng_battmgr_set_thermal_remove(&bm, wallExternal ? 1 : 0);
             }
         }
         if (thermalTimer) {
@@ -730,7 +731,7 @@ public:
         uint32_t thermalWrite = 1;
         PE_parse_boot_argn("charge-thermal-write", &thermalWrite, sizeof thermalWrite);
         thermalWriteEnabled = thermalWrite != 0;
-        uint32_t thermalRemove = 0;
+        uint32_t thermalRemove = 1;
         PE_parse_boot_argn("charge-thermal-remove", &thermalRemove, sizeof thermalRemove);
         thermalRemoveEnabled = thermalRemove != 0;
         uint32_t fccWrite = 0;
