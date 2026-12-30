@@ -359,16 +359,35 @@ jobs:
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s,m=d.get("stubbed",{}),d.get("missing",{}); print("mapping_complete:", d.get("mapping_complete"), "allow_missing:", d.get("allow_missing")); print("stubbed targets:", sum(len(v) for v in s.values()), "missing targets:", sum(len(v) for v in m.values()))' "$REPORT"
           fi
 
+      - name: Keep the prelinked kernel and matching blank Data seed
+        if: steps.kernel.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-ipados27-kernel-seed
+          path: |
+            UniXNU/out/liuqin/*/*/kernel/kernel.macho
+            UniXNU/out/liuqin/*/*/kernel/kernel.json
+            UniXNU/build/liuqin-data.dbr
+            UniXNU/build/liuqin-data.dbr.json
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Build UniXNU EFI package
         id: package
         if: ${{ inputs.steps == 'full' || inputs.steps == '' }}
         working-directory: UniXNU
+        # Mu BaseTools GenFw sets mPhdrBase without reading it. LLVM 23
+        # diagnoses this under -Wall. Keep -Werror for other warnings.
+        env:
+          EXTRA_OPTFLAGS: -Wno-error=unused-but-set-global
         run: ./unixnu build package -D ../device
 
       - name: Build liuqinPkg UEFI firmware (SILICIUM_UEFI.fd)
         id: firmware
         if: ${{ inputs.steps == 'full' || inputs.steps == '' }}
         working-directory: UniXNU
+        env:
+          EXTRA_OPTFLAGS: -Wno-error=unused-but-set-global
         run: ./unixnu build firmware -D ../device --uefi ../uefi-sheng
 
       - name: Build Turnip/Metal/AppSync runtime & payload.img
