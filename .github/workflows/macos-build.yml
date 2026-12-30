@@ -53,7 +53,9 @@ jobs:
     steps:
       - name: Select newest Xcode 26 SDK & free disk space
         run: |
-          XCODE_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode-26*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer 2>/dev/null | sort -V | tail -1 || true)
+          shopt -s nullglob
+          sdks=(/Applications/Xcode_26*.app/Contents/Developer /Applications/Xcode-26*.app/Contents/Developer)
+          XCODE_DIR=$(printf '%s\n' "${sdks[@]}" | sort -V | tail -1)
           if [ -z "$XCODE_DIR" ] || [ ! -d "$XCODE_DIR" ]; then
             XCODE_DIR=$(xcode-select -p)
           fi
@@ -63,6 +65,11 @@ jobs:
           DEVELOPER_DIR="$XCODE_DIR" xcrun --sdk iphoneos --show-sdk-version
           DEVELOPER_DIR="$XCODE_DIR" xcrun clang --version
           df -h "$GITHUB_WORKSPACE"
+          # Intel hosts can take over 18 minutes to remove bundled SDKs. Keep them
+          # when the stock disk has room for the image and prebuilt host tools.
+          if [ "$(uname -m)" = x86_64 ] && [ "$(df -kP "$GITHUB_WORKSPACE" | awk 'END { print $4 }')" -gt 33554432 ]; then
+            exit 0
+          fi
           SELECTED_APP=$(dirname "$(dirname "$XCODE_DIR")")
           for app in /Applications/Xcode*.app; do
             [ -e "$app" ] || continue
@@ -141,7 +148,43 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install host tools
+      - name: Install prebuilt tools on Intel macOS
+        if: runner.arch == 'X64'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          brew install mtools lzfse
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o mamba.tar.bz2 \
+            https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64.tar.bz2
+          echo '535116f6c9ef426f43ca9500615954951fc6f0664f98d43f0d20bc02d6ee8acf  mamba.tar.bz2' | shasum -a 256 -c -
+          tar -xjf mamba.tar.bz2
+          chmod +x bin/micromamba
+          export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba-root"
+          prefix="$RUNNER_TEMP/llvm-env"
+          ./bin/micromamba create -y -p "$prefix" --override-channels -c conda-forge \
+            clang=23.1.7 llvm-tools=23.1.7 lld=23.1.7 dtc=1.7.2 nasm bison glslang shaderc spirv-tools unifdef ninja
+          for tool in clang llvm-nm llvm-objcopy lld-link dtc ninja; do
+            test -x "$prefix/bin/$tool" || { echo "::error::Missing $tool"; exit 1; }
+          done
+          "$prefix/bin/clang" --version
+          "$prefix/bin/lld-link" --version
+          sudo mkdir -p /usr/local/opt
+          for dir in llvm lld; do
+            sudo ln -sfn "$prefix" "/usr/local/opt/$dir"
+          done
+          mkdir -p "$RUNNER_TEMP/ipsw-bin"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o ipsw.tar.gz \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.762/ipsw_3.1.762_macOS_x86_64.tar.gz
+          echo '14ba21b87f3eb720dc6df42c02c40e85ab58c506053ea7a147215182c1d3d7c0  ipsw.tar.gz' | shasum -a 256 -c -
+          tar -xzf ipsw.tar.gz -C "$RUNNER_TEMP/ipsw-bin"
+          chmod +x "$RUNNER_TEMP/ipsw-bin/ipsw"
+          command -v cmake || ./bin/micromamba install -y -p "$prefix" --override-channels -c conda-forge cmake
+          printf '%s\n' "$prefix/bin" "$RUNNER_TEMP/ipsw-bin" >> "$GITHUB_PATH"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install host tools on Apple Silicon
+        if: runner.arch == 'ARM64'
         run: |
           brew install llvm lld mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw ninja
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
@@ -417,7 +460,7 @@ jobs:
           retention-days: 7
 
       - name: Print failure logs inline
-        if: failure()
+        if: failure() && steps.status.outcome != 'skipped'
         working-directory: UniXNU
         run: |
           for f in $(find out/liuqin -name '*.log' -o -name 'lto-build.log' | sort); do
